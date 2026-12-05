@@ -30,6 +30,23 @@ conda activate 4danyone
 pip install -r requirements.txt
 ```
 
+### Apple Silicon
+
+4DAnyone runs on Apple Silicon through PyTorch's Metal backend (`mps`) and needs
+no extra flags: the device layer selects Metal when no CUDA GPU is visible.
+Python 3.11/3.12 and macOS 13+ are required.
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python inference.py --help
+```
+
+See the [Apple Silicon guide](docs/apple-silicon.md) for the execution policy
+(`float16` weights, SDPA attention, FP32 RoPE), the pure-PyTorch 4DGS
+rasterizer, and current limitations.
+
 For faster inference, optionally install [FlashAttention-3](https://github.com/Dao-AILab/flash-attention/tree/main/hopper) or [SageAttention](https://github.com/thu-ml/SageAttention). The installed backend is enabled automatically.
 
 Missing models and examples are downloaded automatically on first use. You can also download them manually:

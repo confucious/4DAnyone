@@ -12,7 +12,7 @@ from PIL import Image
 
 from fdanyone.assets import resolve_foreground_model
 from fdanyone.config import INFERENCE
-from fdanyone.device import select_cuda_device
+from fdanyone.device import resolve_device
 from fdanyone.download import ensure_foreground_model
 from fdanyone.errors import FourDAnyoneError
 from fdanyone.foreground import predict_foreground_masks
@@ -157,7 +157,7 @@ def export_nerfstudio(
     output_dir: str | None = None,
     frame_index: int = 0,
     model_dir: str = "models",
-    device: str = "cuda:0",
+    device: str | None = None,
 ) -> dict:
     """Export one masked multi-view timestamp and visual hull for Nerfstudio.
 
@@ -166,7 +166,8 @@ def export_nerfstudio(
         output_dir: Dataset directory. Defaults to data/ns_data/<clip>/frame_NNN.
         frame_index: Synchronized frame index from 0 through 120.
         model_dir: Model root containing (or receiving) the pinned BiRefNet files.
-        device: CUDA device used for foreground segmentation.
+        device: Accelerator used for foreground segmentation; defaults to the
+            first available device (cuda:N or mps).
     """
 
     result = Path(data_dir).expanduser().resolve()
@@ -193,7 +194,7 @@ def export_nerfstudio(
         for image, camera in zip(images, cameras, strict=True):
             _validate_raster(image, camera)
 
-        device, _ = select_cuda_device(device)
+        device = resolve_device(device)
         ensure_foreground_model(model_dir)
         foreground_model = resolve_foreground_model(model_dir)
         masks = predict_foreground_masks(images, foreground_model, device)

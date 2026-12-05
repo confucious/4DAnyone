@@ -33,7 +33,10 @@ def carve_points(masks, projections, bounds, voxel_size, chunk_size):
     return torch.cat(points).numpy()
 
 
-def carve(training_data, output, device="cuda", *, bounds, carve_chunk, voxel_size):
+def carve(training_data, output, device=None, *, bounds, carve_chunk, voxel_size):
+    from fdanyone.device import resolve_device
+
+    device = resolve_device(device)
     output = Path(output).resolve()
     projections = []
     for camera in training_data.cameras:

@@ -1,4 +1,8 @@
-"""Inspect CUDA's logical devices in a short-lived process, outside the web server."""
+"""Inspect the logical accelerator devices in a short-lived process.
+
+CUDA keeps its ordering/masking rules; Metal exposes one device. Running the
+probe out of process releases any accelerator context when it exits.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +13,7 @@ from pathlib import Path
 
 
 def available_gpus() -> list[str]:
-    """Keep CUDA ordering/masking while releasing the probe's CUDA context on exit."""
+    """Return the display names of the devices this build can use."""
     result = subprocess.run(
         [sys.executable, "-m", "fdanyone.space.gpus"],
         cwd=Path(__file__).resolve().parents[2],
@@ -29,11 +33,14 @@ def main() -> None:
             raise
         names = []
     else:
-        names = (
-            [torch.cuda.get_device_name(index) for index in range(torch.cuda.device_count())]
-            if torch.cuda.is_available()
-            else []
-        )
+        from fdanyone.device import device_name, mps_available
+
+        if torch.cuda.is_available():
+            names = [torch.cuda.get_device_name(index) for index in range(torch.cuda.device_count())]
+        elif mps_available():
+            names = [device_name("mps")]
+        else:
+            names = []
     print(json.dumps(names))
 
 

@@ -43,9 +43,9 @@ NUM_LAYERS = 30
 PATCH_SIZE = (1, 2, 2)
 NORM_EPSILON = 1e-6
 
-# A converted FP64 chunk and its complex product coexist. Accounting for both
-# gives the same one-view production chunk as the original 768 MiB
-# single-allocation limit, while naming the actual temporary budget.
+# The FP32 rotation angle and the two FP32 products of a rotation coexist.
+# Accounting for the temporaries gives the same one-view production chunk as
+# the original 768 MiB single-allocation limit, while naming the actual budget.
 ROPE_TEMPORARY_BUDGET_BYTES = 1536 * 1024**2
 # RMSNorm keeps its FP32 input alive while materializing either the squared
 # values or normalized result. Bound those two full-width temporaries without
@@ -68,6 +68,45 @@ def get_attention_backend(backend: str = "auto") -> str:
     return resolve_attention_backend(backend, availability)
 
 
+# Metal's SDPA materializes the full score matrix: 16k tokens already needs
+# 42 GiB, while the released model attends over ~155k tokens. Keys are therefore
+# streamed in blocks with an online softmax whenever the fused kernels are
+# unavailable. The block size bounds the transient score buffer.
+ATTENTION_KEY_BLOCK = 2048
+
+
+def chunked_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """Exact attention with memory linear in the sequence length.
+
+    ``q``, ``k`` and ``v`` are ``[batch, heads, tokens, dim]``. Each key block
+    re-scales the running denominator and output by the new maximum, which is
+    the standard streaming-softmax identity; the result matches
+    ``scaled_dot_product_attention`` up to float rounding.
+    """
+
+    scale = q.shape[-1] ** -0.5
+    batch, heads, tokens, _ = q.shape
+    value_dim = v.shape[-1]
+    output = torch.zeros((batch, heads, tokens, value_dim), dtype=torch.float32, device=q.device)
+    running_max = torch.full((batch, heads, tokens), float("-inf"), dtype=torch.float32, device=q.device)
+    running_sum = torch.zeros((batch, heads, tokens), dtype=torch.float32, device=q.device)
+    for start in range(0, k.shape[-2], ATTENTION_KEY_BLOCK):
+        keys = k[:, :, start : start + ATTENTION_KEY_BLOCK]
+        values = v[:, :, start : start + ATTENTION_KEY_BLOCK]
+        # The score block stays in the input dtype so the transient buffer is as
+        # small as the weights allow; the running statistics stay in FP32.
+        scores = torch.matmul(q, keys.transpose(-1, -2)).mul_(scale)
+        updated_max = torch.maximum(running_max, scores.amax(-1).float())
+        correction = torch.exp(running_max - updated_max)
+        weights = torch.exp(scores.sub_(updated_max[..., None]))
+        output.mul_(correction[..., None]).add_(torch.matmul(weights, values).float())
+        running_sum.mul_(correction).add_(weights.sum(-1, dtype=torch.float32))
+        running_max = updated_max
+        del scores, weights, keys, values
+    output.div_(running_sum[..., None].clamp_min_(1e-30))
+    return output.to(q.dtype)
+
+
 def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads: int, backend: str) -> torch.Tensor:
     """Evaluate attention with the owning model's resolved backend."""
 
@@ -82,7 +121,14 @@ def attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, num_heads: int,
     q = rearrange(q, "b s (n d) -> b n s d", n=num_heads)
     k = rearrange(k, "b s (n d) -> b n s d", n=num_heads)
     v = rearrange(v, "b s (n d) -> b n s d", n=num_heads)
-    output = sageattn(q, k, v) if backend == "sageattention" else F.scaled_dot_product_attention(q, k, v)
+    if backend == "sageattention":
+        output = sageattn(q, k, v)
+    elif q.device.type == "mps":
+        # No fused SDPA kernel on Metal, so stream the keys instead of
+        # materializing an O(tokens^2) score matrix.
+        output = chunked_attention(q, k, v)
+    else:
+        output = F.scaled_dot_product_attention(q, k, v)
     return rearrange(output, "b n s d -> b s (n d)", n=num_heads)
 
 
@@ -133,20 +179,29 @@ def normalized_modulation(
 
 
 def sinusoidal_embedding_1d(dim: int, position: torch.Tensor) -> torch.Tensor:
+    # FP32 keeps Metal, CUDA and CPU on one code path; float64 is unsupported on
+    # MPS. Timesteps stay below 1000, so FP32 phases retain sub-degree accuracy.
     sinusoid = torch.outer(
-        position.to(torch.float64),
+        position.to(torch.float32),
         torch.pow(
             10000,
-            -torch.arange(dim // 2, dtype=torch.float64, device=position.device).div(dim // 2),
+            -torch.arange(dim // 2, dtype=torch.float32, device=position.device).div(dim // 2),
         ),
     )
     return torch.cat([torch.cos(sinusoid), torch.sin(sinusoid)], dim=1).to(position.dtype)
 
 
 def precompute_freqs_cis(dim: int, end: int = 1024, theta: float = 10000.0) -> torch.Tensor:
+    """Rotation angles for rotary position embedding, in radians.
+
+    The reference implementation materialized complex128 phasors. Keeping the
+    angle real lets every backend evaluate the rotation with cos/sin, and it
+    keeps the trailing dimension contract used by ``_spatial_frequencies``.
+    """
+
     frequencies = 1.0 / (theta ** (torch.arange(0, dim, 2)[: dim // 2].double() / dim))
     phases = torch.outer(torch.arange(end, device=frequencies.device), frequencies)
-    return torch.polar(torch.ones_like(phases), phases)
+    return phases.to(torch.float32)
 
 
 def precompute_freqs_cis_3d(
@@ -162,26 +217,36 @@ def precompute_freqs_cis_3d(
 
 
 def gelu_tanh(x: torch.Tensor) -> torch.Tensor:
-    """Apply tanh-GELU while reusing its inference input buffer."""
+    """Apply tanh-GELU while reusing its inference input buffer.
 
-    if torch.is_grad_enabled():
+    The in-place aten kernel is a CUDA-pinned optimization; every other
+    backend uses the functional form so the graph still runs on Metal.
+    """
+
+    if torch.is_grad_enabled() or x.device.type != "cuda":
         return F.gelu(x, approximate="tanh")
     return torch.ops.aten.gelu_.default(x, approximate="tanh")
 
 
-def _rotate_rope_chunk(chunk: torch.Tensor, freqs: torch.Tensor) -> torch.Tensor:
-    complex_chunk = torch.view_as_complex(
-        chunk.to(torch.float64).reshape(chunk.shape[0], chunk.shape[1], chunk.shape[2], -1, 2)
-    )
-    return torch.view_as_real(complex_chunk * freqs).reshape_as(chunk)
+def _rotate_rope_chunk(chunk: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Rotate interleaved pairs by the precomputed cos/sin of their angles."""
+
+    pairs = chunk.reshape(chunk.shape[0], chunk.shape[1], chunk.shape[2], -1, 2)
+    first, second = pairs.unbind(-1)
+    rotated = torch.stack((first * cos - second * sin, first * sin + second * cos), dim=-1)
+    return rotated.reshape_as(chunk)
 
 
 def rope_apply(x: torch.Tensor, freqs: torch.Tensor, num_heads: int) -> torch.Tensor:
-    """Apply the checkpoint's FP64 RoPE with bounded temporary storage."""
+    """Apply RoPE in FP32 with bounded temporary storage on any backend."""
 
     headed = rearrange(x, "b s (n d) -> b s n d", n=num_heads)
-    fp64_bytes = headed[0].numel() * torch.empty((), dtype=torch.float64).element_size()
-    temporary_bytes_per_batch = 2 * fp64_bytes
+    # ``freqs`` is (tokens, 1, pairs); lift it to (1, tokens, 1, pairs) so it
+    # broadcasts over the view dim, heads and chunked view slices.
+    cos = torch.cos(freqs).unsqueeze(0)
+    sin = torch.sin(freqs).unsqueeze(0)
+    fp32_bytes = headed[0].numel() * torch.empty((), dtype=torch.float32).element_size()
+    temporary_bytes_per_batch = 2 * fp32_bytes
     batch_chunk = max(
         1,
         min(headed.shape[0], ROPE_TEMPORARY_BUDGET_BYTES // temporary_bytes_per_batch),
@@ -191,13 +256,13 @@ def rope_apply(x: torch.Tensor, freqs: torch.Tensor, num_heads: int) -> torch.Te
         chunks = []
         for start in range(0, headed.shape[0], batch_chunk):
             chunk = headed[start : start + batch_chunk]
-            chunks.append(_rotate_rope_chunk(chunk, freqs).flatten(2).to(headed.dtype))
+            chunks.append(_rotate_rope_chunk(chunk.float(), cos, sin).flatten(2).to(headed.dtype))
         return torch.cat(chunks, dim=0)
 
     output = torch.empty_like(headed)
     for start in range(0, headed.shape[0], batch_chunk):
         chunk = headed[start : start + batch_chunk]
-        output[start : start + batch_chunk].copy_(_rotate_rope_chunk(chunk, freqs))
+        output[start : start + batch_chunk].copy_(_rotate_rope_chunk(chunk.float(), cos, sin))
     return output.flatten(2)
 
 
@@ -273,6 +338,12 @@ class CrossAttention(nn.Module):
         self.norm_k = RMSNorm(dim, eps=eps)
 
     def forward(self, x: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        # Metal aborts the process (not raises) when a matmul consumes a
+        # stride-0 broadcast tensor, which is what ``repeat`` returns. Cross
+        # attention reuses one text context across views, so this copy is the
+        # only place that shape can reach a Linear.
+        if not context.is_contiguous():
+            context = context.contiguous()
         q = self.norm_q.forward_inplace(self.q(x))
         k = self.norm_k.forward_inplace(self.k(context))
         v = self.v(context)

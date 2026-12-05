@@ -11,7 +11,7 @@ from fdanyone.reconstruction.settings import DEFAULTS
 from fdanyone.reconstruction.viewer.shared import view
 
 
-def reconstruct(data_dir, output_dir, *, resume=True, model_dir=None, masks=None, device="cuda", **training):
+def reconstruct(data_dir, output_dir, *, resume=True, model_dir=None, masks=None, device=None, **training):
     """Carve, train and render a 4DAnyone result. See also: render and view.
 
     Omitted training options reuse saved settings; conflicting overrides fail.
@@ -47,7 +47,7 @@ reconstruct.__signature__ = _signature.replace(
 )
 
 
-def render(model, output, *, trajectory="orbit360", time=None, anchor=0, background="black", fps=None, device="cuda"):
+def render(model, output, *, trajectory="orbit360", time=None, anchor=0, background="black", fps=None, device=None):
     """Render a standalone .npz model. Trajectory: orbit360, orbit180, dataset or a JSON path."""
     from fdanyone.reconstruction.render import render_video
 

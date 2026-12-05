@@ -1,4 +1,4 @@
-"""Read-only Gaussian playback on one CUDA worker, with bounded temporal caches."""
+"""Read-only Gaussian playback on one accelerator worker, with bounded temporal caches."""
 
 import time
 from collections import OrderedDict
@@ -7,6 +7,8 @@ from pathlib import Path
 
 import cv2
 import torch
+
+from fdanyone.device import resolve_device
 
 from ..checkpoint import load_render_model, render_config
 from ..gaussian import evaluate_conditional
@@ -45,13 +47,8 @@ class PlaybackModel:
 
 
 class Renderer:
-    def __init__(self, model_path, device="cuda", title=None, *, ground_grid=True):
-        if not str(device).startswith("cuda"):
-            raise ValueError("The interactive renderer requires CUDA")
-        device = torch.device(device)
-        if device.index is None:
-            device = torch.device("cuda", torch.cuda.current_device())
-        torch.cuda.set_device(device)
+    def __init__(self, model_path, device=None, title=None, *, ground_grid=True):
+        device = torch.device(resolve_device(device))
         torch.set_num_threads(4)
         self.device = device
         self.started = time.perf_counter()

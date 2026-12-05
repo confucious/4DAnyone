@@ -1,4 +1,9 @@
-"""One gsplat backend shared by training and offline rendering."""
+"""One Gaussian rasterization API shared by training and offline rendering.
+
+CUDA uses the pinned gsplat kernels. Every other accelerator (Metal in
+particular) uses :mod:`fdanyone.reconstruction.splatting`, a differentiable
+pure-PyTorch rasterizer with the same projection and compositing math.
+"""
 
 import math
 
@@ -33,20 +38,29 @@ class Camera:
         return (ndc[:, :2].abs() < 1.2).all(-1) & (ndc[:, 2].abs() < 1.01)
 
 
-def render(model, camera: Camera, time, *, marginal_threshold):
+def gsplat_available(device) -> bool:
+    """Whether the pinned gsplat CUDA extension can rasterize on ``device``."""
+
+    if torch.device(device).type != "cuda":
+        return False
+    try:
+        from gsplat.cuda._backend import _C
+    except ImportError:
+        return False
+    return _C is not None
+
+
+def unpack_covariance(packed):
+    """Expand the six packed upper-triangle values into ``[N, 3, 3]`` matrices."""
+
+    xx, xy, xz, yy, yz, zz = packed.unbind(-1)
+    return torch.stack((xx, xy, xz, xy, yy, yz, xz, yz, zz), dim=-1).reshape(-1, 3, 3)
+
+
+def _render_gsplat(xyz, packed_cov, rgb, opacity, camera):
     from gsplat.cuda._wrapper import fully_fused_projection, isect_offset_encode, isect_tiles, rasterize_to_pixels
 
     height, width = camera.height, camera.width
-    xyz, packed_cov, rgb, opacity, indices = model.evaluate(
-        time,
-        camera.center,
-        marginal_threshold,
-        visibility=camera.visible,
-        packed=True,
-    )
-    if not len(xyz):
-        zero = model.xyz.sum() * 0
-        return (zero.expand(3, height, width), zero.expand(1, height, width), None)
     radii, means, depths, conics, _ = fully_fused_projection(
         xyz,
         packed_cov,
@@ -71,8 +85,46 @@ def render(model, camera: Camera, time, *, marginal_threshold):
     return (
         image[0].permute(2, 0, 1),
         alpha[0].permute(2, 0, 1),
-        (indices, means, radii[0].amax(-1) / max(height, width), (width, height)),
+        (means, radii[0].amax(-1) / max(height, width)),
     )
+
+
+def _render_torch(xyz, packed_cov, rgb, opacity, camera):
+    from .splatting import rasterize
+
+    height, width = camera.height, camera.width
+    image, alpha, means, radii = rasterize(
+        xyz,
+        unpack_covariance(packed_cov),
+        rgb,
+        opacity,
+        camera.view,
+        camera.k,
+        width,
+        height,
+        camera.near,
+        camera.far,
+    )
+    if means.requires_grad:
+        means.retain_grad()
+    return image, alpha, (means, radii / max(height, width))
+
+
+def render(model, camera: Camera, time, *, marginal_threshold):
+    height, width = camera.height, camera.width
+    xyz, packed_cov, rgb, opacity, indices = model.evaluate(
+        time,
+        camera.center,
+        marginal_threshold,
+        visibility=camera.visible,
+        packed=True,
+    )
+    if not len(xyz):
+        zero = model.xyz.sum() * 0
+        return (zero.expand(3, height, width), zero.expand(1, height, width), None)
+    render_view = _render_gsplat if gsplat_available(xyz.device) else _render_torch
+    image, alpha, (means, radii) = render_view(xyz, packed_cov, rgb, opacity, camera)
+    return image, alpha, (indices, means, radii, (width, height))
 
 
 @torch.no_grad()

@@ -237,14 +237,18 @@ def _encode_pose_batch(pose_encoder, videos):
 
     import torch
 
-    with torch.inference_mode(), torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+    from fdanyone.device import autocast
+
+    with torch.inference_mode(), autocast(videos.device):
         encoded = pose_encoder(videos)
     expected = (videos.shape[0], *POSE_FEATURE_SHAPE)
-    if tuple(encoded.shape) != expected or encoded.dtype != torch.bfloat16:
+    if tuple(encoded.shape) != expected or encoded.dtype != videos.dtype:
         raise FourDAnyoneError(
-            f"PoseEncoder returned dtype={encoded.dtype}, shape={tuple(encoded.shape)}; expected BF16 {expected}."
+            f"PoseEncoder returned dtype={encoded.dtype}, shape={tuple(encoded.shape)}; "
+            f"expected {videos.dtype} {expected}."
         )
-    return encoded.detach().to(device="cpu").contiguous()
+    # The published bank is BF16 storage; staging casts it back per device.
+    return encoded.detach().to(device="cpu", dtype=torch.bfloat16).contiguous()
 
 
 def _pose_jobs(
@@ -288,9 +292,10 @@ def _execute_pose_job(
     video_shape = None
     batch = None
     prefix = pose_encoder.temporal_prefix
+    batch_dtype = next(pose_encoder.parameters()).dtype
     for batch_index, skeleton in enumerate(job.skeletons):
         LOGGER.info("Loading skeleton conditioning from %s", skeleton.path.name)
-        decoded = conditioning.load_skeleton_tensor([skeleton]).to(dtype=torch.bfloat16, device="cpu").contiguous()
+        decoded = conditioning.load_skeleton_tensor([skeleton]).to(dtype=batch_dtype, device="cpu").contiguous()
         if decoded.ndim != 5 or decoded.shape[0] != 1:
             raise FourDAnyoneError(f"Expected one 5D skeleton tensor, got shape {tuple(decoded.shape)}.")
         current_shape = tuple(decoded.shape[1:])
@@ -298,7 +303,7 @@ def _execute_pose_job(
             video_shape = current_shape
             batch = torch.empty(
                 (job.batch_size, video_shape[0], video_shape[1] + prefix, *video_shape[2:]),
-                dtype=torch.bfloat16,
+                dtype=batch_dtype,
                 device=device,
             ).fill_(-1)
         elif current_shape != video_shape:
@@ -329,8 +334,6 @@ def build_pose_feature_cache(
     builders restore canonical camera order regardless of completion order.
     """
 
-    import torch
-
     from fdanyone.model.loader import load_pose_encoder
 
     view_plan = conditioning.view_plan
@@ -355,14 +358,17 @@ def build_pose_feature_cache(
     jobs = (*rcp_jobs, *target_jobs)
     worker_count = min(len(jobs), len(devices))
     stopped = Event()
-    prototype = load_pose_encoder(checkpoint_path, "cpu")
+    from fdanyone.device import compute_dtype
+
+    prototype = load_pose_encoder(checkpoint_path, "cpu", compute_dtype(devices[0]))
     pose_encoders = [prototype]
     pose_encoders.extend(deepcopy(prototype) for _ in range(worker_count - 1))
 
     def run(worker_index: int) -> None:
+        from fdanyone.device import set_device
+
         device = devices[worker_index]
-        device_index = int(device.removeprefix("cuda:"))
-        torch.cuda.set_device(device_index)
+        set_device(device)
         pose_encoder = pose_encoders[worker_index]
         try:
             pose_encoder.to(device)
@@ -379,8 +385,10 @@ def build_pose_feature_cache(
             stopped.set()
             raise
         finally:
+            from fdanyone.device import empty_cache
+
             pose_encoder.to("cpu")
-            torch.cuda.empty_cache()
+            empty_cache()
 
     with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="pose") as pool:
         futures = [pool.submit(run, worker_index) for worker_index in range(worker_count)]

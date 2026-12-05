@@ -37,9 +37,12 @@ def make_masks(images, output, model_path, device):
                 print(f"masks {index}/{len(paths)}", flush=True)
 
 
-def prepare(result, output, masks=None, model_dir="models", device="cuda", *, source_id=None):
+def prepare(result, output, masks=None, model_dir="models", device=None, *, source_id=None):
     import av
 
+    from fdanyone.device import resolve_device
+
+    device = resolve_device(device)
     result, output = Path(result).resolve(), Path(output).resolve()
     if output.exists() or result == output or result in output.parents:
         raise ValueError("Use a new output directory outside the source result")

@@ -11,6 +11,13 @@ Install the following dependencies in the `4danyone` environment:
 pip install --no-build-isolation -r requirements-4dgs.txt
 ```
 
+CUDA trains and renders with the pinned [gsplat](https://github.com/nerfstudio-project/gsplat)
+kernels. Every other backend - Apple Silicon's `mps` in particular - uses the
+differentiable pure-PyTorch rasterizer in `fdanyone/reconstruction/splatting.py`,
+which `requirements-4dgs.txt` keeps free of the CUDA-only pins. See the
+[Apple Silicon guide](apple-silicon.md) for the execution policy and the
+expected performance difference.
+
 ## Usage
 
 Train a 4DGS model using the 4DAnyone inference results:
@@ -118,5 +125,5 @@ For all viewer options, run `python reconstruct.py view --help`.
 | Argument | Default | Description |
 | --- | --- | --- |
 | `--port` | `7861` | Shared port for independently launched viewers. |
-| `--device` | `cuda` | Rendering device, such as `cuda:1`. |
+| `--device` | first accelerator | Rendering device, such as `cuda:1` or `mps`. |
 | `--max_fps` | `30` | Maximum playback frame rate. |

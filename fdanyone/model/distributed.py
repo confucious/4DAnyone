@@ -355,7 +355,10 @@ def denoise_targets_distributed(
     if len(devices) < 2:
         raise ValueError("Distributed denoising requires at least two GPUs.")
     if not torch.distributed.is_available() or not torch.distributed.is_nccl_available():
-        raise FourDAnyoneError("Multi-GPU inference requires a PyTorch build with NCCL support.")
+        raise FourDAnyoneError(
+            "Multi-GPU inference requires a CUDA PyTorch build with NCCL support. "
+            "Metal (mps) exposes a single device, so target views are denoised sequentially."
+        )
     validate_routes(routes, int(initial_latents.shape[0]))
     if len(routes) != denoising_profile.num_inference_steps:
         raise ValueError(

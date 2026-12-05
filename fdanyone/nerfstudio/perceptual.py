@@ -37,12 +37,14 @@ VGG19_CONV_CHANNELS = (
 VGG19_FEATURE_LAYERS = (2, 4, 6, 10, 14)
 VGG19_POOL_AFTER = frozenset((2, 4, 8, 12))
 PERCEPTUAL_FEATURE_DIVISORS = (2.6, 4.8, 3.7, 5.6, 0.15)
-PERCEPTUAL_COMPUTE_DTYPES = ("float32", "bfloat16")
+PERCEPTUAL_COMPUTE_DTYPES = ("float32", "bfloat16", "float16")
 
 
 @cache
-def _supports_bfloat16(device_index: int) -> bool:
+def _supports_bfloat16(device_type: str, device_index: int) -> bool:
     # Check the tensor's GPU, and do not mistake BF16 emulation for native support.
+    if device_type != "cuda":
+        return True
     with torch.cuda.device(device_index):
         supported = torch.cuda.is_bf16_supported(including_emulation=False)
     if not supported:
@@ -61,13 +63,19 @@ def _autocast_context(compute_dtype: str, device: torch.device) -> AbstractConte
         raise ValueError(f"perceptual compute dtype must be one of: {choices}.")
     if compute_dtype == "float32":
         return nullcontext()
-    if device.type != "cuda":
-        raise RuntimeError("bfloat16 perceptual computation currently requires CUDA.")
-    device_index = device.index if device.index is not None else torch.cuda.current_device()
-    if not _supports_bfloat16(device_index):
-        # Override any surrounding mixed-precision context as well.
-        return torch.autocast(device_type="cuda", enabled=False)
-    return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    if device.type not in ("cuda", "mps"):
+        # Reductions in half precision on CPU are slower and less accurate.
+        return nullcontext()
+    if device.type == "cuda":
+        device_index = device.index if device.index is not None else torch.cuda.current_device()
+        if not _supports_bfloat16("cuda", device_index):
+            # Override any surrounding mixed-precision context as well.
+            return torch.autocast(device_type="cuda", enabled=False)
+        return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    # Metal has no bfloat16 convolution path; float16 autocast keeps the loss
+    # running with the same published FC feature weighting.
+    dtype = torch.float16 if compute_dtype in ("bfloat16", "float16") else torch.float32
+    return torch.autocast(device_type="mps", dtype=dtype)
 
 
 def _validated_weights(path: Path) -> Mapping[str, torch.Tensor]:
@@ -165,13 +173,25 @@ def perceptual_distance(
 class VGG19PerceptualLoss(nn.Module):
     """The reconstruction objective's VGG-19 loss, not standard LPIPS."""
 
-    def __init__(self, weights_path: str | Path, compute_dtype: str = "float32", *, include_rgb: bool = True) -> None:
+    def __init__(
+        self,
+        weights_path: str | Path,
+        compute_dtype: str = "float32",
+        *,
+        include_rgb: bool = True,
+        device: str | None = None,
+    ) -> None:
         super().__init__()
         if compute_dtype not in PERCEPTUAL_COMPUTE_DTYPES:
             choices = ", ".join(PERCEPTUAL_COMPUTE_DTYPES)
             raise ValueError(f"perceptual compute dtype must be one of: {choices}.")
         self.compute_dtype = compute_dtype
         self.include_rgb = include_rgb
+        if device is not None:
+            # Validate the dtype/backend pairing eagerly, before training starts.
+            from fdanyone.device import resolve_device
+
+            _autocast_context(compute_dtype, torch.device(resolve_device(device)))
         self.features = MatConvNetVGG19Features(weights_path)
         self.register_buffer(
             "imagenet_mean",

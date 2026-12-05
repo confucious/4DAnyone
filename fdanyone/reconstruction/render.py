@@ -15,9 +15,13 @@ from .trajectory import trajectory
 
 @torch.no_grad()
 def render_video(
-    model_path, output, kind="orbit360", device="cuda", fixed_time=None, anchor=0, *, background="black", fps=None
+    model_path, output, kind="orbit360", device=None, fixed_time=None, anchor=0, *, background="black", fps=None
 ):
     import av
+
+    from fdanyone.device import resolve_device
+
+    device = resolve_device(device)
 
     if background not in ("black", "white", "gray"):
         raise ValueError("Background must be black, white or gray")

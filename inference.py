@@ -53,10 +53,12 @@ def inference(
         mhr70_regressor_path: Local SMPL-X-to-MHR70 regressor override.
         gvhmr_root: Path to the GVHMR source checkout.
         gpu_ids: GPU IDs used for parallel pose/VAE view stages and target
-            denoising. Omit to use all visible GPUs.
+            denoising. Omit to use all visible GPUs. Apple Silicon exposes one
+            Metal device, so only [0] is accepted there.
         attention_backend: auto uses SDPA when any selected GPU has at most
             24 GiB; otherwise it prefers FlashAttention-3, then SageAttention,
             then SDPA. Override with sdpa, sageattention, or flash_attn_3.
+            Metal always evaluates SDPA; the other two are CUDA-only.
         target_fps: auto preserves the input clock unless it divides evenly
             to 24, 25, or 30 FPS; a positive number requests an explicit FPS.
         start_time: Clip start time on the input timeline, in seconds.

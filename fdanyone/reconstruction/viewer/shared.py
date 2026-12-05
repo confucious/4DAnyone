@@ -224,7 +224,7 @@ def view(
     label="",
     host="127.0.0.1",
     port=7861,
-    device="cuda",
+    device=None,
     title=None,
     width=None,
     height=None,

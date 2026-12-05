@@ -77,7 +77,7 @@ class Session:
 def create_app(
     model=None,
     *,
-    device="cuda",
+    device=None,
     title=None,
     width=None,
     height=None,

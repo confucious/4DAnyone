@@ -15,6 +15,15 @@ from typing import TYPE_CHECKING, TypeVar
 import numpy as np
 
 from fdanyone.config import INFERENCE
+from fdanyone.device import (
+    autocast,
+    compute_dtype,
+    empty_cache,
+    peak_memory_bytes,
+    reset_peak_memory_stats,
+    set_device,
+    synchronize,
+)
 from fdanyone.errors import FourDAnyoneError
 from fdanyone.video import write_video
 
@@ -28,10 +37,8 @@ LOGGER = logging.getLogger("fdanyone")
 Output = TypeVar("Output")
 
 
-def _bf16_autocast():
-    import torch
-
-    return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+def _bf16_autocast(device: str):
+    return autocast(device)
 
 
 def _rgb_frames(video: Tensor) -> tuple[np.ndarray, ...]:
@@ -44,7 +51,7 @@ def _rgb_frames(video: Tensor) -> tuple[np.ndarray, ...]:
 
 
 class VaeExecutor:
-    """Run independent views on an ordered CUDA device pool.
+    """Run independent views on an ordered accelerator device pool.
 
     Each worker owns one model replica and processes a deterministic strided
     subset of camera indices. Models return to CPU between stages so the same
@@ -53,8 +60,9 @@ class VaeExecutor:
 
     def __init__(self, model: WanVideoVAE38, devices: tuple[str, ...]) -> None:
         if not devices:
-            raise FourDAnyoneError("VAE execution requires at least one CUDA device.")
+            raise FourDAnyoneError("VAE execution requires at least one accelerator device.")
         self.devices = devices
+        self.dtype = compute_dtype(devices[0])
         self._models = [model]
         self.last_peak_vram_bytes: dict[str, dict[str, int]] = {}
 
@@ -62,7 +70,7 @@ class VaeExecutor:
     def load(cls, path: str | Path, devices: tuple[str, ...]) -> VaeExecutor:
         from fdanyone.model.loader import load_vae
 
-        return cls(load_vae(path), devices)
+        return cls(load_vae(path, compute_dtype(devices[0]) if devices else None), devices)
 
     @property
     def latent_channels(self) -> int:
@@ -93,8 +101,6 @@ class VaeExecutor:
         operation: Callable[[WanVideoVAE38, str, tuple[int, ...], Event], None],
         stopped: Event | None = None,
     ) -> None:
-        import torch
-
         worker_count = self._worker_count(num_views, len(self.devices))
         self._ensure_models(worker_count)
         stopped = Event() if stopped is None else stopped
@@ -102,19 +108,16 @@ class VaeExecutor:
 
         def run(worker_index: int) -> None:
             device = self.devices[worker_index]
-            device_index = int(device.removeprefix("cuda:"))
             model = self._models[worker_index]
             indices = self._worker_indices(num_views, worker_index, worker_count)
-            torch.cuda.set_device(device_index)
-            torch.cuda.reset_peak_memory_stats(device_index)
+            set_device(device)
+            reset_peak_memory_stats(device)
             try:
                 model.to(device)
                 operation(model, device, indices, stopped)
-                torch.cuda.synchronize(device_index)
-                peaks[device] = {
-                    "allocated": int(torch.cuda.max_memory_allocated(device_index)),
-                    "reserved": int(torch.cuda.max_memory_reserved(device_index)),
-                }
+                synchronize(device)
+                allocated, reserved = peak_memory_bytes(device)
+                peaks[device] = {"allocated": allocated, "reserved": reserved}
             except BaseException:
                 stopped.set()
                 raise
@@ -134,36 +137,30 @@ class VaeExecutor:
         # Do not let a completed worker release cached mappings while a peer is
         # still executing.  This raced with expandable segments in low-memory
         # multi-GPU inference.  Join every worker before serial cache cleanup.
-        for worker_index in range(worker_count):
-            torch.cuda.set_device(int(self.devices[worker_index].removeprefix("cuda:")))
-            torch.cuda.empty_cache()
+        empty_cache()
         self.last_peak_vram_bytes = peaks
 
     @staticmethod
     def _encode_view(model: WanVideoVAE38, video: Tensor, device: str) -> Tensor:
-        import torch
-
         if INFERENCE.tiled_vae:
             tile_size = tuple(size * model.upsampling_factor for size in INFERENCE.vae_tile_size)
             tile_stride = tuple(stride * model.upsampling_factor for stride in INFERENCE.vae_tile_stride)
-            batched = video.unsqueeze(0).to(dtype=torch.bfloat16, device="cpu")
+            batched = video.unsqueeze(0).to(dtype=compute_dtype(device), device="cpu")
             return model.tiled_encode(batched, device, tile_size, tile_stride)
-        batched = video.unsqueeze(0).to(dtype=torch.bfloat16, device=device)
+        batched = video.unsqueeze(0).to(dtype=compute_dtype(device), device=device)
         return model.encode_view(batched)
 
     @staticmethod
     def _decode_view(model: WanVideoVAE38, latent: Tensor, device: str) -> Tensor:
-        import torch
-
         if INFERENCE.tiled_vae:
-            batched = latent.unsqueeze(0).to(dtype=torch.bfloat16, device="cpu")
+            batched = latent.unsqueeze(0).to(dtype=compute_dtype(device), device="cpu")
             return model.tiled_decode(
                 batched,
                 device,
                 INFERENCE.vae_tile_size,
                 INFERENCE.vae_tile_stride,
             )
-        batched = latent.unsqueeze(0).to(dtype=torch.bfloat16, device=device)
+        batched = latent.unsqueeze(0).to(dtype=compute_dtype(device), device=device)
         return model.decode_view(batched)
 
     def encode(self, videos: Tensor) -> Tensor:
@@ -176,7 +173,7 @@ class VaeExecutor:
         outputs: list[Tensor | None] = [None] * videos.shape[0]
 
         def operation(model: WanVideoVAE38, device: str, indices: tuple[int, ...], stopped: Event) -> None:
-            with torch.inference_mode(), _bf16_autocast():
+            with torch.inference_mode(), _bf16_autocast(device):
                 for index in indices:
                     if stopped.is_set():
                         return
@@ -219,7 +216,7 @@ class VaeExecutor:
                 indices: tuple[int, ...],
                 worker_stop: Event,
             ) -> None:
-                with torch.inference_mode(), _bf16_autocast():
+                with torch.inference_mode(), _bf16_autocast(device):
                     for index in indices:
                         if worker_stop.is_set():
                             return

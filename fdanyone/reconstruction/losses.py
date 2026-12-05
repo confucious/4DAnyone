@@ -54,7 +54,10 @@ class Objective:
             from fdanyone.nerfstudio.perceptual import VGG19PerceptualLoss
 
             self.perceptual = VGG19PerceptualLoss(
-                perceptual_weights, perceptual_compute_dtype, include_rgb=perceptual_include_rgb
+                perceptual_weights,
+                perceptual_compute_dtype,
+                include_rgb=perceptual_include_rgb,
+                device=device,
             ).to(device)
 
     def __call__(self, image, alpha, target, mask, step=0):

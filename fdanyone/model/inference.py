@@ -1,8 +1,9 @@
 """Hydra/Lightning-free multi-view generation.
 
 RCP and final target generation share one source encoding and prompt embedding.
-Target groups execute sequentially on one GPU or concurrently across multiple
-GPUs; TCR optionally shifts their membership between denoising steps.
+Target groups execute sequentially on one accelerator or concurrently across
+multiple CUDA GPUs; TCR optionally shifts their membership between denoising
+steps. Metal has a single device, so it always takes the sequential path.
 """
 
 from __future__ import annotations
@@ -18,6 +19,13 @@ from typing import TYPE_CHECKING, TypedDict
 
 from fdanyone.assets import BaseAssets
 from fdanyone.config import INFERENCE, DenoisingProfile
+from fdanyone.device import (
+    autocast,
+    compute_dtype,
+    device_index,
+    device_name,
+    empty_cache,
+)
 from fdanyone.errors import FourDAnyoneError
 from fdanyone.model.conditioning import (
     PoseFeatureBank,
@@ -80,7 +88,7 @@ class _GenerationPlan:
 
     @property
     def primary_device_index(self) -> int:
-        return int(self.primary_device.removeprefix("cuda:"))
+        return device_index(self.primary_device)
 
     @property
     def distributed(self) -> bool:
@@ -92,19 +100,14 @@ class _GenerationPlan:
 
 
 def _empty_cuda_cache() -> None:
-    import torch
-
     gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+    empty_cache()
 
 
-def _bf16_autocast():
-    """Match Lightning's ``bf16-mixed`` inference context without Lightning."""
+def _bf16_autocast(device: str):
+    """Match Lightning's ``bf16-mixed`` inference context on any accelerator."""
 
-    import torch
-
-    return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return autocast(device)
 
 
 def _channels_last_source_layout(video):
@@ -114,7 +117,11 @@ def _channels_last_source_layout(video):
 
     if video.ndim != 5:
         raise FourDAnyoneError(f"Expected a 5D video tensor, got shape {tuple(video.shape)}.")
-    return video.contiguous(memory_format=torch.channels_last_3d)
+    try:
+        return video.contiguous(memory_format=torch.channels_last_3d)
+    except RuntimeError:
+        # Metal has no channels-last-3d layout; the plain layout is equivalent.
+        return video.contiguous()
 
 
 def _noise(
@@ -124,6 +131,7 @@ def _noise(
     num_frames: int,
     seed: int,
     device: str,
+    dtype=None,
 ) -> Tensor:
     import torch
 
@@ -136,7 +144,7 @@ def _noise(
     )
     generator = torch.Generator("cpu").manual_seed(seed)
     return torch.randn(shape, generator=generator, device="cpu", dtype=torch.float32).to(
-        dtype=torch.bfloat16, device=device
+        dtype=dtype or compute_dtype(device), device=device
     )
 
 
@@ -172,7 +180,7 @@ def _denoise_rcp(
     pose_features.copy_group(tuple(range(len(camera_ids))), pose_feature_batch)
     null_pose_feature = pose_features.null_features
 
-    with torch.inference_mode(), _bf16_autocast():
+    with torch.inference_mode(), _bf16_autocast(device):
         for step_index, _ in enumerate(tqdm(denoiser.scheduler.timesteps, desc=f"RCP 1-to-{len(camera_ids)}")):
             latents = denoise_group(
                 denoiser,
@@ -222,7 +230,7 @@ def _denoise_targets_single(
     group_size = len(routes[0][0])
     pose_feature_batch = pose_features.allocate_group(group_size, "cpu")
 
-    with torch.inference_mode(), _bf16_autocast():
+    with torch.inference_mode(), _bf16_autocast(device):
         for step_index, groups in enumerate(tqdm(routes, desc=f"Generate {num_views} target views")):
             for view_indices in groups:
                 index = torch.tensor(view_indices, dtype=torch.long, device="cpu")
@@ -247,8 +255,6 @@ def _resolve_generation_plan(
     conditioning: Conditioning,
     devices: tuple[str, ...],
 ) -> _GenerationPlan:
-    import torch
-
     if conditioning.num_frames != INFERENCE.num_frames:
         raise FourDAnyoneError("Generation requires the frozen 121-frame contract.")
     if not devices:
@@ -261,13 +267,8 @@ def _resolve_generation_plan(
         raise FourDAnyoneError("RCP skeleton count does not match the resolved view plan.")
 
     primary_device = devices[0]
-    primary_device_index = int(primary_device.removeprefix("cuda:"))
     dit_devices = select_worker_devices(devices, view_plan.num_groups)
-    LOGGER.info(
-        "Using %s (%s)",
-        primary_device,
-        torch.cuda.get_device_name(primary_device_index),
-    )
+    LOGGER.info("Using %s (%s)", primary_device, device_name(primary_device))
     if len(dit_devices) < len(devices):
         LOGGER.info(
             "Using %d of %d candidate GPUs for DiT and all %d for independent view stages",
@@ -364,7 +365,7 @@ def generate_views(
     )
     root = Path(output_dir).expanduser().resolve()
     root.mkdir(parents=True, exist_ok=False)
-    metrics = GenerationMetrics(plan.primary_device_index)
+    metrics = GenerationMetrics(plan.primary_device)
 
     with metrics.stage("prompt"):
         context = load_prompt_context(assets.prompt_context)
@@ -389,6 +390,7 @@ def generate_views(
                     turbo_lora_path=turbo_lora_path,
                     profile=denoising_profile,
                     attention_backend=attention_backend,
+                    device=plan.primary_device,
                 )
                 if plan.needs_primary_denoiser
                 else None
@@ -450,6 +452,7 @@ def generate_views(
                 num_frames=INFERENCE.num_frames,
                 seed=seed,
                 device="cpu",
+                dtype=compute_dtype(plan.primary_device),
             )
             if plan.distributed:
                 target_latents, parallelism = _denoise_targets_multi_gpu(

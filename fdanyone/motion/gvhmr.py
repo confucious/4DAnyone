@@ -22,6 +22,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from fdanyone.device import empty_cache
 from fdanyone.errors import AssetError, VideoContractError
 from fdanyone.motion.result import SMPL_PARAMETER_NAMES, MotionResult
 from fdanyone.vendor.pytorch3d_compat import install_if_needed as install_pytorch3d_compat
@@ -327,7 +328,7 @@ def run_gvhmr(
         with torch.inference_mode():
             prediction = detach_to_cpu(model.predict(data, static_cam=True))
         del model, data
-        torch.cuda.empty_cache()
+        empty_cache()
 
     result = MotionResult(
         gvhmr_revision=revision,

@@ -55,32 +55,40 @@ def batches(training_data, sampler, start, end, device, *, batch_size, loader_wo
     planned = Sampler(sampler.size, seed)
     planned.restore(sampler.state_dict())
     kwargs = dict(prefetch_factor=2, multiprocessing_context="spawn") if loader_workers else {}
+    # Pinned host memory and copy streams only exist with a CUDA device; Metal
+    # copies synchronously from pageable memory instead.
+    cuda = torch.device(device).type == "cuda"
     loader = DataLoader(
         InputPixels(training_data),
         batch_sampler=planned_batches(planned, batch_size, start, end),
         num_workers=loader_workers,
-        pin_memory=True,
+        pin_memory=cuda,
         worker_init_fn=worker_init,
         generator=torch.Generator().manual_seed(seed),
         **kwargs,
     )
     iterator = iter(loader)
-    stream = torch.cuda.Stream(device=device)
+    stream = torch.cuda.Stream(device=device) if cuda else None
 
     def preload():
         try:
             pixels, indices = next(iterator)
         except StopIteration:
             return None
-        with torch.cuda.stream(stream):
-            pixels = pixels.to(device, non_blocking=True).float().div_(255)
+        if stream is None:
+            pixels = pixels.to(device).float().div_(255)
+        else:
+            with torch.cuda.stream(stream):
+                pixels = pixels.to(device, non_blocking=True).float().div_(255)
         return pixels, indices.tolist()
 
     pending = preload()
     for step in range(start, end):
-        torch.cuda.current_stream(device).wait_stream(stream)
+        if stream is not None:
+            torch.cuda.current_stream(device).wait_stream(stream)
         pixels, indices = pending
-        pixels.record_stream(torch.cuda.current_stream(device))
+        if stream is not None:
+            pixels.record_stream(torch.cuda.current_stream(device))
         pending = preload() if step + 1 < end else None
         expected = sampler.next(batch_size, step)
         if indices != expected:

@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from fdanyone.device import resolve_device, rng_state
 from fdanyone.io import sha256_file
 
 from .gaussian import Gaussians
@@ -52,7 +53,7 @@ def save_checkpoint(
         sh_threshold=topology.sh_threshold,
         sampler=sampler.state_dict(),
         rng=torch.get_rng_state(),
-        cuda_rng=torch.cuda.get_rng_state(model.xyz.device),
+        cuda_rng=rng_state(model.xyz.device),
         background_rng=background_rng,
     )
     # Publish the render model first; the PT replacement commits the saved step.
@@ -62,7 +63,8 @@ def save_checkpoint(
     os.replace(temporary, path)
 
 
-def load_checkpoint(path, device="cuda"):
+def load_checkpoint(path, device=None):
+    device = resolve_device(device)
     payload = torch.load(path, map_location="cpu", weights_only=True, mmap=True)
     if payload.get("format") != 1:
         raise ValueError("Unsupported reconstruction checkpoint")
@@ -103,8 +105,10 @@ def save_render_model(path, payload):
     os.replace(temporary, path)
 
 
-def load_render_model(path, device="cuda"):
+def load_render_model(path, device=None):
     """Load the standalone NPZ model; training checkpoints are a separate format."""
+
+    device = resolve_device(device)
     if Path(path).suffix != ".npz":
         raise ValueError("Rendering requires a .npz model, not a training .pt checkpoint")
     with np.load(path, allow_pickle=False) as archive:

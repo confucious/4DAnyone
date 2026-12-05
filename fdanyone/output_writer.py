@@ -26,10 +26,12 @@ if TYPE_CHECKING:
 def _runtime_metadata(device: str) -> dict:
     import torch
 
+    from fdanyone.device import describe_device
+
     cuda = {
         "available": torch.cuda.is_available(),
         "torch_cuda": torch.version.cuda,
-        "cudnn": torch.backends.cudnn.version(),
+        "cudnn": torch.backends.cudnn.version() if torch.cuda.is_available() else None,
         "allocator_config": os.environ.get(CUDA_ALLOCATOR_CONF),
     }
     if torch.cuda.is_available():
@@ -48,6 +50,7 @@ def _runtime_metadata(device: str) -> dict:
         "platform": platform.platform(),
         "torch": torch.__version__,
         "cuda": cuda,
+        "accelerator": describe_device(device),
     }
 
 

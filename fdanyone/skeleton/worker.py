@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from fdanyone.device import select_cuda_device
+from fdanyone.device import select_device
 from fdanyone.motion.result import MotionResult
 from fdanyone.skeleton.pipeline import build_skeleton_conditioning
 from fdanyone.video import load_canonical_working_clip
@@ -15,7 +15,7 @@ from fdanyone.views import ViewPlan
 
 def main(request_path: str) -> None:
     request = json.loads(Path(request_path).read_text())
-    device, _ = select_cuda_device(request["device"])
+    device, _ = select_device(request["device"])
     clip = load_canonical_working_clip(request["working_video"], request["clip_metadata"])
     motion = MotionResult.load(request["motion_result_dir"])
     build_skeleton_conditioning(

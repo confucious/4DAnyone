@@ -13,6 +13,7 @@ import numpy as np
 
 from fdanyone.assets import BIREFNET_REPO_ID, BIREFNET_REVISION
 from fdanyone.config import CAMERA, CROP, FOREGROUND, INFERENCE, SKELETON, CameraConfig
+from fdanyone.device import empty_cache
 from fdanyone.errors import AssetError, FourDAnyoneError, VideoContractError
 from fdanyone.foreground import iter_foreground_masks, predict_foreground_masks
 from fdanyone.geometry.cameras import (
@@ -273,7 +274,7 @@ def _body_geometry(
         mesh_faces,
     )
     del smplx, vertices_global, vertices_incam, vertices_smpl, vertices_world, keypoints_global, keypoints_world
-    torch.cuda.empty_cache()
+    empty_cache()
     return result
 
 

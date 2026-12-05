@@ -38,7 +38,8 @@ def launch(
         gvhmr_root: Path to the GVHMR source checkout.
         cache_dir: Logs, body geometry, and scene recordings.
         gpu_ids: Initially selected GPU IDs, e.g. [0] or [0,1].
-            Omit to select all CUDA-visible GPUs, as in the CLI.
+            Omit to select all visible devices, as in the CLI. Apple Silicon
+            exposes one Metal device.
         attention_backend: auto, sdpa, sageattention, or flash_attn_3.
         server_name: Server bind address.
         server_port: Server port, from 1 to 65535.

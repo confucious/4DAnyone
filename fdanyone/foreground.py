@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image
 
 from fdanyone.config import FOREGROUND
+from fdanyone.device import empty_cache
 
 
 def _validate_frames(frames, shape):
@@ -73,8 +74,7 @@ def iter_foreground_masks(
     finally:
         del model
         gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        empty_cache()
 
 
 def predict_foreground_masks(

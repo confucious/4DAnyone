@@ -36,17 +36,27 @@ def source_identity(result, masks=None):
 
 
 def check_runtime(settings, device):
+    """Fail before any data work if this device cannot train or render."""
+
     import torch
-    from gsplat.cuda._backend import _C
 
-    from .kernels import extension
+    from fdanyone.device import mps_available, resolve_device
 
-    if torch.device(device).type != "cuda" or not torch.cuda.is_available():
-        raise ValueError("4DGS training requires a CUDA GPU")
-    if _C is None:
-        raise RuntimeError("gsplat CUDA backend is unavailable")
-    with torch.cuda.device(device):
+    from .rasterizer import gsplat_available
+
+    device = resolve_device(device)
+    kind = torch.device(device).type
+    if kind == "cuda":
+        if not gsplat_available(device):
+            raise RuntimeError("gsplat CUDA backend is unavailable; install requirements-4dgs.txt")
+        from .kernels import extension
+
         extension()
+    elif kind == "mps":
+        if not mps_available():
+            raise ValueError("Metal Performance Shaders is unavailable in this PyTorch build")
+    else:
+        raise ValueError(f"4DGS training requires a CUDA or Metal (mps) device, got {device!r}")
     if settings["perceptual_weight"]:
         from fdanyone.nerfstudio.perceptual import VGG19PerceptualLoss
 
@@ -54,6 +64,7 @@ def check_runtime(settings, device):
             settings["perceptual_weights"],
             settings["perceptual_compute_dtype"],
             include_rgb=settings["perceptual_include_rgb"],
+            device=device,
         )
 
 
@@ -117,7 +128,7 @@ def completed_checkpoint(output, steps):
     return checkpoint
 
 
-def run(data_dir, output_dir, options=None, *, model_dir=None, masks=None, device="cuda", resume=True, stop_after=None):
+def run(data_dir, output_dir, options=None, *, model_dir=None, masks=None, device=None, resume=True, stop_after=None):
     from .carve import carve
     from .checkpoint import perceptual_identity
     from .initialization import InitialPoints
@@ -128,6 +139,9 @@ def run(data_dir, output_dir, options=None, *, model_dir=None, masks=None, devic
     if type(resume) is not bool:
         raise ValueError("resume must be True or False")
     options = {} if options is None else dict(options)
+    from fdanyone.device import resolve_device
+
+    device = resolve_device(device)
     result = Path(data_dir).expanduser().resolve()
     output = Path(output_dir).expanduser().resolve()
     if output == result or result in output.parents or output in result.parents:

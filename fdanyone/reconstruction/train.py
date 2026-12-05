@@ -8,6 +8,15 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from fdanyone.device import (
+    device_type,
+    manual_seed,
+    peak_memory_bytes,
+    reset_peak_memory_stats,
+    resolve_device,
+    set_rng_state,
+)
+
 from .checkpoint import load_checkpoint, perceptual_identity, save_checkpoint
 from .data import write_json
 from .densification import Topology
@@ -104,15 +113,16 @@ def initialize_model(training_data, points, settings, device):
 
 
 def train(
-    training_data, points, output, settings, device="cuda", resume=False, stop_after=None, *, restore=check_settings
+    training_data, points, output, settings, device=None, resume=False, stop_after=None, *, restore=check_settings
 ):
     settings = restore(settings)
+    device = resolve_device(device)
     if training_data.image_scale != settings["image_scale"]:
         raise ValueError("Training data and configured image_scale differ")
     if stop_after is not None and stop_after <= 0:
         raise ValueError("--stop-after must be positive")
-    if torch.device(device).type != "cuda":
-        raise ValueError("Training requires a CUDA GPU")
+    if device_type(device) not in ("cuda", "mps"):
+        raise ValueError(f"Training requires a CUDA or Metal (mps) accelerator, got {device!r}")
     output = Path(output)
     sizes = {
         (int(c["height"] * settings["image_scale"]), int(c["width"] * settings["image_scale"]))
@@ -141,11 +151,12 @@ def train(
         raise FileExistsError("A checkpoint exists; use --resume or a new output")
     if resume and not checkpoint.exists():
         raise FileNotFoundError("No checkpoint to resume")
-    torch.manual_seed(settings["seed"])
-    torch.cuda.manual_seed(settings["seed"])
-    torch.backends.cuda.matmul.allow_tf32 = True
-    torch.backends.cudnn.allow_tf32 = True
-    torch.backends.cudnn.benchmark = True
+    manual_seed(settings["seed"], device)
+    if device_type(device) == "cuda":
+        # TF32 and cuDNN autotuning are CUDA-only switches.
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cudnn.benchmark = True
     torch.set_num_threads(min(torch.get_num_threads(), 8))
     spatial_scale = float(
         np.min(np.subtract(settings["bounds"][1], settings["bounds"][0])) / settings["space_scale"] / 2
@@ -175,7 +186,7 @@ def train(
         topology.sh_threshold = payload["sh_threshold"]
         sampler.restore(payload["sampler"])
         torch.set_rng_state(payload["rng"].cpu())
-        torch.cuda.set_rng_state(payload["cuda_rng"].cpu(), device)
+        set_rng_state(payload["cuda_rng"].cpu(), device)
         start_step = payload["step"]
         if objective.background_generator is not None:
             state = payload.get("background_rng")
@@ -201,7 +212,7 @@ def train(
         temporary.write_text("".join(line + "\n" for line in lines))
         temporary.replace(log_path)
     write_json(output / "config.json", settings)
-    torch.cuda.reset_peak_memory_stats(device)
+    reset_peak_memory_stats(device)
     started = time.monotonic()
     end_step = settings["steps"] if stop_after is None else min(settings["steps"], start_step + stop_after)
     if end_step <= start_step:
@@ -250,7 +261,7 @@ def train(
                     points=len(model),
                     degree=model.degree,
                     seconds=time.monotonic() - started,
-                    peak_memory_bytes=torch.cuda.max_memory_allocated(device),
+                    peak_memory_bytes=peak_memory_bytes(device)[0],
                     **counts,
                 )
                 log.write(json.dumps(record) + "\n")

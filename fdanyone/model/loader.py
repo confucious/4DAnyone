@@ -100,7 +100,7 @@ def _load_dit(checkpoint_path: Path, attention_backend: str):
     return dit.eval().requires_grad_(False), metadata
 
 
-def load_pose_encoder(checkpoint_path: str | Path, device: str):
+def load_pose_encoder(checkpoint_path: str | Path, device: str, dtype=None):
     """Load only the small pose encoder partition from the DiT checkpoint."""
 
     import torch
@@ -115,7 +115,9 @@ def load_pose_encoder(checkpoint_path: str | Path, device: str):
         pose_encoder = PoseEncoder(out_dim=MODEL_DIM, in_channels=3)
     _strict_assign(pose_encoder, state_dict, "4DAnyone pose encoder checkpoint")
     del state_dict
-    return pose_encoder.to(device=device, dtype=torch.bfloat16).eval().requires_grad_(False)
+    from fdanyone.device import compute_dtype
+
+    return pose_encoder.to(device=device, dtype=dtype or compute_dtype(device)).eval().requires_grad_(False)
 
 
 def _load_vae(path: Path, dtype):
@@ -135,12 +137,12 @@ def _load_vae(path: Path, dtype):
     return vae.to(dtype=dtype).eval().requires_grad_(False)
 
 
-def load_vae(path: str | Path):
+def load_vae(path: str | Path, dtype=None):
     """Load the frozen Wan VAE as an independent generation stage."""
 
-    import torch
+    from fdanyone.device import compute_dtype, select_devices
 
-    return _load_vae(Path(path), torch.bfloat16)
+    return _load_vae(Path(path), dtype or compute_dtype(select_devices()[0]))
 
 
 def load_denoiser(
@@ -149,14 +151,14 @@ def load_denoiser(
     turbo_lora_path: str | Path | None,
     profile: DenoisingProfile,
     attention_backend: str,
+    device: str | None = None,
 ) -> Denoiser:
     """Load one DiT and configure its denoising trajectory."""
 
-    import torch
-
+    from fdanyone.device import compute_dtype, select_devices
     from fdanyone.vendor.diffsynth.schedulers.flow_match import FlowMatchScheduler
 
-    dtype = torch.bfloat16
+    dtype = compute_dtype(device or select_devices()[0])
     checkpoint = Path(checkpoint_path).expanduser().resolve()
     if not checkpoint.is_file():
         raise AssetError(f"4DAnyone checkpoint does not exist: {checkpoint}")

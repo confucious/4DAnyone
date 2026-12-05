@@ -6,14 +6,14 @@ import json
 import sys
 from pathlib import Path
 
-from fdanyone.device import select_cuda_device
+from fdanyone.device import select_device
 from fdanyone.motion.gvhmr import run_gvhmr
 from fdanyone.video import load_canonical_working_clip
 
 
 def main(request_path: str) -> None:
     request = json.loads(Path(request_path).read_text())
-    device, _ = select_cuda_device(request["device"])
+    device, _ = select_device(request["device"])
     clip = load_canonical_working_clip(request["working_video"], request["clip_metadata"])
     common = {
         "clip": clip,

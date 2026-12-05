@@ -24,7 +24,7 @@ from fdanyone.assets import (
     resolve_turbo_lora,
 )
 from fdanyone.config import BASE24, INFERENCE, RANK64_DELTA4
-from fdanyone.device import CUDA_ALLOCATOR_CONF, select_cuda_devices
+from fdanyone.device import CUDA_ALLOCATOR_CONF, select_devices
 from fdanyone.download import ensure_example_video, ensure_models, ensure_smplx
 from fdanyone.errors import ConfigurationError, FourDAnyoneError
 from fdanyone.inputs import normalize_reference_paths, validate_input_files
@@ -235,7 +235,7 @@ def run_pipeline(
     # Check before downloads and decoding, then again when locking the output.
     output.validate_available()
     validate_required_video_codecs()
-    devices = select_cuda_devices(gpu_ids)
+    devices = select_devices(gpu_ids)
     device = devices[0]
 
     from fdanyone.vendor.diffsynth.models.wan_video_dit import get_attention_backend
