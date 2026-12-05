@@ -8,7 +8,35 @@ from dataclasses import dataclass
 from fdanyone.config import CAMERA
 from fdanyone.errors import ConfigurationError
 
-VIEWS_PER_GROUP = 6
+DEFAULT_VIEWS_PER_GROUP = 6
+VIEWS_PER_GROUP_ENVIRONMENT = "FDANYONE_VIEWS_PER_GROUP"
+
+
+def _views_per_group() -> int:
+    """Denoising group size, overridable for devices with less headroom.
+
+    The group is the batch of target views one DiT forward sees, so it sets the
+    activation peak of the whole denoising stage. It must still divide the view
+    count evenly, which the view-plan validation below enforces.
+    """
+
+    import os
+
+    raw = os.environ.get(VIEWS_PER_GROUP_ENVIRONMENT, "").strip()
+    if not raw:
+        return DEFAULT_VIEWS_PER_GROUP
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"{VIEWS_PER_GROUP_ENVIRONMENT} must be a positive integer, got {raw!r}."
+        ) from exc
+    if value <= 0:
+        raise ConfigurationError(f"{VIEWS_PER_GROUP_ENVIRONMENT} must be a positive integer, got {value}.")
+    return value
+
+
+VIEWS_PER_GROUP = _views_per_group()
 MIN_PITCH = -15
 MAX_PITCH = 45
 
