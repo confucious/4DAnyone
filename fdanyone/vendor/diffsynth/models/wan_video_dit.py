@@ -69,9 +69,9 @@ def get_attention_backend(backend: str = "auto") -> str:
 
 
 # Metal's SDPA materializes the full score matrix: 16k tokens already needs
-# 42 GiB, while the released model attends over ~155k tokens. Keys are therefore
-# streamed in blocks with an online softmax whenever the fused kernels are
-# unavailable. The block size bounds the transient score buffer.
+# 42 GiB, while the released 1280x704 clip attends over 31x80x44 = 109k tokens
+# per view. Keys are therefore streamed in blocks with an online softmax
+# whenever the fused kernels are unavailable; the block bounds that transient.
 ATTENTION_KEY_BLOCK = 2048
 
 

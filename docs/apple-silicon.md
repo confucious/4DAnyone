@@ -58,20 +58,21 @@ convolutions, bilinear resampling) have no `bfloat16` implementation.
 
 ## Limitations
 
-- **Human motion recovery needs GVHMR.** `third_party/GVHMR` is a separate
-  checkout with its own dependencies (`hmr4d`, detectron2-style tooling) and is
-  not installed by `requirements.txt`. Initialise it with
-  `git submodule update --init third_party/GVHMR` and follow its install guide.
-  The 4DAnyone stages downstream of motion (DiT, VAE, conditioning, 4DGS)
-  are portable; GVHMR's own CUDA assumptions are out of scope here.
+- **Human motion recovery needs GVHMR.** `third_party/GVHMR` is checked out but
+  its checkpoints are not: `python scripts/download_model.py` fetches and links
+  them. Its own `requirements.txt` pins `torch==2.3.0+cu121`, so install only
+  its pure-Python dependencies alongside this environment instead of its
+  requirements file, and note that its inference path (103 `cuda` call sites
+  across `hmr4d`) still assumes CUDA. The 4DAnyone stages downstream of motion
+  (DiT, VAE, conditioning, 4DGS) are portable; GVHMR itself is not ported.
 - **Generation is compute-bound, not memory-bound.** PyTorch's Metal SDPA
-  materializes the full score matrix, and the DiT attends over ~155k tokens per
-  view (31x96x52 latent tokens). `attention()` therefore streams keys in
+  materializes the full score matrix, and a 1280x704 clip makes the DiT attend
+  over 109k tokens per view (31x80x44). `attention()` therefore streams keys in
   2048-token blocks with an online softmax, which keeps memory linear and is
-  numerically identical to SDPA, but one call still measures ~60 s on an M-series
-  GPU (about 2.5 TFLOPS effective against ~147 TFLOP of work). A full clip is
-  hours, so use Metal for validation, small view counts, and reconstruction
-  rather than production rendering.
+  numerically identical to SDPA. Measured on an M-series GPU: 59 s for one
+  155k-token call, about 2.5 TFLOPS effective, so roughly 30 s at the
+  production 109k grid and hours per finished clip. Use Metal for validation,
+  small view counts, and reconstruction rather than production rendering.
 - **No FP64 and no complex tensors.** Any new code that needs them must compute
   on the CPU, as the RoPE and timestep embeddings now do.
 - **Stride-0 matmul inputs crash Metal.** `torch.nn.Linear` on a tensor produced
