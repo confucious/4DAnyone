@@ -72,6 +72,22 @@ Projected total for one clip: denoising ~60–75 min (two waves of four steps),
 decode ~168 min, encode and pose ~3 min, so roughly four hours. The decode stage
 is now more than half the run.
 
+The group switch does not bound the proposal stage. RCP activates on
+`enable_rcp and total_views > VIEWS_PER_GROUP`, so shrinking the group to three
+turns RCP *on* for the same six targets, and RCP denoises every proposal view in
+one forward regardless of the group size. The first attempt with three views
+therefore died at `RCP 1-to-6` step 0 with the same SIGSEGV, ten minutes in. The
+working configuration passes `--enable_rcp False`, which is what the released
+recipe uses for a six-view single-group layout anyway.
+
+Splitting the targets into two groups is a quality deviation, not only a
+memory trade: the DiT's multiview attention rearranges views into the token
+axis, so all views in one forward attend to each other. Two groups of three
+never attend across the split. TCR rotates group membership between the four
+steps, which recovers some of that coupling, but a result from this
+configuration should not be compared numerically against a single-group
+reference.
+
 ## Recommendations, in the order I would take them
 
 1. **Chunk the FFN over tokens.** `_feed_forward` materialises the entire hidden
