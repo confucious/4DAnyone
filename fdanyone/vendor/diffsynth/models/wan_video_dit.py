@@ -10,6 +10,7 @@ runtime.
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn as nn
@@ -69,10 +70,12 @@ def get_attention_backend(backend: str = "auto") -> str:
 
 
 # Metal's SDPA materializes the full score matrix: 16k tokens already needs
-# 42 GiB, while the released 1280x704 clip attends over 31x80x44 = 109k tokens
-# per view. Keys are therefore streamed in blocks with an online softmax
-# whenever the fused kernels are unavailable; the block bounds that transient.
-ATTENTION_KEY_BLOCK = 2048
+# 42 GiB, while the released 1280x704 clip attends over 31x40x22 = 27,280
+# tokens per view. Keys are therefore streamed in blocks with an online softmax
+# whenever the fused kernels are unavailable. The block bounds the transient
+# score tensor (heads x tokens x block x 2 bytes), which is the largest
+# allocation in a step, so hosts with less headroom can shrink it.
+ATTENTION_KEY_BLOCK = int(os.environ.get("FDANYONE_ATTENTION_KEY_BLOCK", "2048"))
 
 
 def chunked_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
