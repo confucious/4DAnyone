@@ -18,7 +18,10 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger("fdanyone")
 _GENERATED = ("cameras.json", "skeletons", "videos", "metadata.json")
-_DIRECTORIES = {"gvhmr", "skeletons", "videos", ".inference"}
+# Resumable generation state (denoising checkpoints, decoded views). It lives
+# across retries and is removed once the run has published.
+RESUME_DIRECTORY = "generation"
+_DIRECTORIES = {"gvhmr", "skeletons", "videos", ".inference", RESUME_DIRECTORY}
 
 
 def read_output_metadata(directory: str | Path) -> dict:
@@ -47,6 +50,7 @@ class OutputDirectory:
         self.destination = resolve_output_path(destination)
         self.motion_dir = self.destination / "gvhmr"
         self.working = self.destination / ".inference"
+        self.resume_dir = self.working / RESUME_DIRECTORY
         self._owner = self.working / ".4danyone"
         self._publishing = self.working / ".publishing"
 
@@ -65,7 +69,9 @@ class OutputDirectory:
             allowed.update(_GENERATED[:-1])
         self._check_entries(self.destination, allowed)
         if self.working.exists():
-            self._check_entries(self.working, {*_GENERATED, "gvhmr", ".4danyone", ".publishing"})
+            self._check_entries(
+                self.working, {*_GENERATED, "gvhmr", ".4danyone", ".publishing", RESUME_DIRECTORY}
+            )
             if any(self.working.iterdir()) and not self._owner.is_file():
                 raise ConfigurationError(f"Unrecognized staging directory: {self.working}. Choose a new --output_dir.")
 
@@ -89,7 +95,7 @@ class OutputDirectory:
         self._owner.touch(exist_ok=True)
         # Ownership survives an interruption in cleanup itself.
         for path in self.working.iterdir():
-            if path == self._owner:
+            if path in (self._owner, self.resume_dir):
                 continue
             if path.is_dir():
                 remove_tree(path)
@@ -124,6 +130,8 @@ class OutputDirectory:
             self.validate_available()
             self._prepare()
             yield self.working
+            # Resume state is a cache, not an artifact: it never publishes.
+            remove_tree(self.resume_dir)
             self._publish()
             try:
                 remove_tree(self.working)

@@ -11,7 +11,7 @@ from __future__ import annotations
 import gc
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -33,6 +33,7 @@ from fdanyone.model.conditioning import (
     load_prompt_context,
 )
 from fdanyone.model.denoise import denoise_group
+from fdanyone.model.denoise_cache import LatentCheckpoint, request_fingerprint
 from fdanyone.model.distributed import (
     WorkerReport,
     denoise_targets_distributed,
@@ -203,8 +204,13 @@ def _denoise_targets_single(
     initial_latents: Tensor,
     routes: Routes,
     device: str,
+    checkpoint: LatentCheckpoint | None = None,
 ) -> Tensor:
-    """Denoise view groups on the GPU while the full target state stays on the CPU."""
+    """Denoise view groups on the GPU while the full target state stays on the CPU.
+
+    When a checkpoint is supplied, completed steps are skipped and every step
+    that finishes is persisted, so a killed run resumes where it stopped.
+    """
 
     import torch
     from tqdm.auto import tqdm
@@ -224,6 +230,22 @@ def _denoise_targets_single(
             f"{len(routes)} routes for {num_timesteps} timesteps."
         )
     latents = initial_latents
+    completed = 0
+    if checkpoint is not None:
+        restored = checkpoint.restore()
+        if restored is not None:
+            stored, completed = restored
+            if tuple(stored.shape) != tuple(latents.shape) or stored.dtype != latents.dtype:
+                LOGGER.warning(
+                    "Discarding a denoising checkpoint shaped %s %s; this run needs %s %s",
+                    tuple(stored.shape),
+                    stored.dtype,
+                    tuple(latents.shape),
+                    latents.dtype,
+                )
+                completed = 0
+            else:
+                latents = stored
     source = src_latents.to(dtype=denoiser.dtype, device=device)
     context = context.to(dtype=denoiser.dtype, device=device)
     null_pose_feature = pose_features.null_features
@@ -231,7 +253,9 @@ def _denoise_targets_single(
     pose_feature_batch = pose_features.allocate_group(group_size, "cpu")
 
     with torch.inference_mode(), _bf16_autocast(device):
-        for step_index, groups in enumerate(tqdm(routes, desc=f"Generate {num_views} target views")):
+        for step_index, groups in enumerate(tqdm(routes, desc=f"Generate {num_views} target views", initial=completed)):
+            if step_index < completed:
+                continue
             for view_indices in groups:
                 index = torch.tensor(view_indices, dtype=torch.long, device="cpu")
                 local_latents = torch.index_select(latents, 0, index).to(device)
@@ -247,6 +271,8 @@ def _denoise_targets_single(
                 )
                 latents.index_copy_(0, index, local_latents.to("cpu"))
                 del local_latents
+            if checkpoint is not None:
+                checkpoint.record(latents, step_index + 1)
     return latents
 
 
@@ -341,6 +367,46 @@ def _denoise_targets_multi_gpu(
     }
 
 
+def _generation_fingerprint(
+    *,
+    conditioning: Conditioning,
+    checkpoint_path: str | Path,
+    turbo_lora_path: str | Path | None,
+    denoising_profile: DenoisingProfile,
+    seed: int,
+    devices: tuple[str, ...],
+) -> str:
+    """Identify everything a resumed latent state depends on.
+
+    The output directory is already pinned to one request by its run file, so
+    this covers the generation settings and the weights themselves; the source
+    clip and motion are the same by construction.
+    """
+
+    def identity(path: str | Path | None) -> dict[str, object] | None:
+        if path is None:
+            return None
+        resolved = Path(path).expanduser()
+        try:
+            stat = resolved.stat()
+        except OSError:
+            return {"path": str(resolved)}
+        return {"name": resolved.name, "size": stat.st_size, "mtime_ns": stat.st_mtime_ns}
+
+    return request_fingerprint(
+        {
+            "checkpoint": identity(checkpoint_path),
+            "turbo_lora": identity(turbo_lora_path),
+            "profile": asdict(denoising_profile),
+            "seed": seed,
+            "frames": conditioning.num_frames,
+            "fps": [conditioning.fps_num, conditioning.fps_den],
+            "view_plan": conditioning.view_plan.to_dict(),
+            "devices": list(devices),
+        }
+    )
+
+
 def generate_views(
     *,
     conditioning: Conditioning,
@@ -352,6 +418,7 @@ def generate_views(
     output_dir: str | Path,
     devices: tuple[str, ...],
     seed: int,
+    resume_dir: str | Path | None = None,
 ) -> GeneratedViews:
     """Generate proposal and target views with the pipeline's resolved backend."""
 
@@ -446,6 +513,26 @@ def generate_views(
         parallelism = None
         with metrics.stage("target_denoise"):
             routes = _target_routes(view_plan=plan.view_plan, profile=denoising_profile)
+            checkpoint = None
+            if resume_dir is not None:
+                # Distributed generation keeps its own worker protocol and has no
+                # shared latent state to persist.
+                checkpoint = (
+                    None
+                    if plan.distributed
+                    else LatentCheckpoint(
+                        Path(resume_dir),
+                        _generation_fingerprint(
+                            conditioning=conditioning,
+                            checkpoint_path=checkpoint_path,
+                            turbo_lora_path=turbo_lora_path,
+                            denoising_profile=denoising_profile,
+                            seed=seed,
+                            devices=devices,
+                        ),
+                        len(routes),
+                    )
+                )
             initial_latents = _noise(
                 vae=vae,
                 num_views=plan.view_plan.num_target_views,
@@ -482,6 +569,7 @@ def generate_views(
                     initial_latents=initial_latents,
                     routes=routes,
                     device=plan.primary_device,
+                    checkpoint=checkpoint,
                 )
                 denoiser = None
                 _empty_cuda_cache()
@@ -497,10 +585,19 @@ def generate_views(
         del target_pose_features, target_sources, context
 
         with metrics.stage("target_decode_and_publish"):
-            target_root = root / "target"
-            target_root.mkdir()
+            # Decoding is per view and slow, so a resumed run keeps completed
+            # views next to the latent checkpoint and only decodes the rest.
+            if checkpoint is None:
+                target_root = root / "target"
+                target_root.mkdir()
+            else:
+                target_root = checkpoint.directory / "target"
+                target_root.mkdir(parents=True, exist_ok=True)
             target_videos = vae.publish_targets(
-                target_latents, target_root, Fraction(conditioning.fps_num, conditioning.fps_den)
+                target_latents,
+                target_root,
+                Fraction(conditioning.fps_num, conditioning.fps_den),
+                reuse=checkpoint is not None,
             )
         _merge_view_stage_peak(metrics, "target_decode_and_publish", vae)
 

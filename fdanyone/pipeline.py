@@ -361,6 +361,7 @@ def run_pipeline(
                 output_dir=scratch / "generation",
                 devices=devices,
                 seed=seed,
+                resume_dir=output.resume_dir,
             )
             PROGRESS.info("Saving and validating generated videos", extra={"fraction": 0.92})
             summary = write_output(

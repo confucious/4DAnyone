@@ -147,6 +147,16 @@ python inference.py \
 └── videos/00.mp4 ... <N-1>.mp4     # target videos
 ```
 
+### Interrupted Runs
+
+Generation is the expensive part, and it resumes. After each denoising step the
+latent state is written to `<clip>/.inference/generation/`, together with every
+target view that has finished decoding; a killed or interrupted run that is
+started again with the same arguments and `--output_dir` continues from the last
+completed step and decodes only the views that are missing. The state is
+discarded as soon as the output publishes, and it is ignored rather than reused
+when the weights, seed, or view plan changed.
+
 ### Custom Data
 
 Use an input video with:

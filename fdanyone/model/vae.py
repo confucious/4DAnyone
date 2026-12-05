@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import os
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from copy import deepcopy
@@ -190,6 +191,7 @@ class VaeExecutor:
         self,
         latents: Tensor,
         sink: Callable[[int, tuple[np.ndarray, ...]], Output],
+        reused: dict[int, Output] | None = None,
     ) -> tuple[Output, ...]:
         import torch
 
@@ -198,6 +200,9 @@ class VaeExecutor:
                 f"VAE latents must be CPU [V,C,F,H,W], got {tuple(latents.shape)} on {latents.device}."
             )
         num_views = int(latents.shape[0])
+        keep = dict(reused or {})
+        if any(index < 0 or index >= num_views for index in keep):
+            raise FourDAnyoneError("Reused view indices fall outside the latent batch.")
         worker_count = self._worker_count(num_views, len(self.devices))
         slots = BoundedSemaphore(worker_count)
         sink_futures: list[Future[Output] | None] = [None] * num_views
@@ -220,6 +225,8 @@ class VaeExecutor:
                     for index in indices:
                         if worker_stop.is_set():
                             return
+                        if index in keep:
+                            continue
                         slots.acquire()
                         try:
                             decoded = self._decode_view(model, latents[index], device)
@@ -243,25 +250,51 @@ class VaeExecutor:
             for future in sink_futures:
                 if future is not None and future.done() and future.exception() is not None:
                     future.result()
-            if any(future is None for future in sink_futures):
+            missing = [
+                index for index, future in enumerate(sink_futures) if future is None and index not in keep
+            ]
+            if missing:
                 raise RuntimeError("VAE decode completed without every canonical view.")
-            return tuple(future.result() for future in sink_futures if future is not None)
+            return tuple(
+                keep[index] if index in keep else sink_futures[index].result()  # type: ignore[union-attr]
+                for index in range(num_views)
+            )
 
-    def publish_targets(self, latents: Tensor, output_dir: Path, fps: Fraction) -> tuple[Path, ...]:
+    def publish_targets(
+        self,
+        latents: Tensor,
+        output_dir: Path,
+        fps: Fraction,
+        *,
+        reuse: bool = False,
+    ) -> tuple[Path, ...]:
         video_root = output_dir / "videos"
-        video_root.mkdir(parents=True, exist_ok=False)
+        video_root.mkdir(parents=True, exist_ok=reuse)
+        existing: dict[int, Path] = {}
+        if reuse:
+            for camera_id in range(int(latents.shape[0])):
+                path = video_root / f"{camera_id:02d}.mp4"
+                if path.is_file() and path.stat().st_size > 0:
+                    existing[camera_id] = path
+            if existing:
+                LOGGER.info("Reusing %d already decoded target views", len(existing))
 
         def publish(camera_id: int, rgb_frames: tuple[np.ndarray, ...]) -> Path:
-            LOGGER.info("Publishing target camera %02d", camera_id)
-            return write_video(
+            path = video_root / f"{camera_id:02d}.mp4"
+            # A view only counts as done once its file has been renamed into place.
+            staged = video_root / f"{camera_id:02d}.part.mp4"
+            write_video(
                 iter(rgb_frames),
-                video_root / f"{camera_id:02d}.mp4",
+                staged,
                 fps,
                 crf=INFERENCE.target_h264_crf,
                 preset=INFERENCE.h264_preset,
             )
+            os.replace(staged, path)
+            LOGGER.info("Publishing target camera %02d", camera_id)
+            return path
 
-        return self._decode_and_publish(latents, publish)
+        return self._decode_and_publish(latents, publish, existing)
 
     def release_replicas(self) -> None:
         """Keep one CPU model while releasing stage-local parallel replicas."""
