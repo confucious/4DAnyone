@@ -55,18 +55,39 @@ the pipeline's exit status looked clean because `tee` was the last process in
 the shell pipeline. The crash report is under
 `~/Library/Logs/DiagnosticReports/python3.12-*.ips`.
 
-Interpretation: the 94 GB peak was measured on an idle machine. With ordinary
-desktop memory in use, the same step does not fit, thrashes, and then the
-driver faults. The 3x slowdown is the warning sign; the segfault is the
-consequence.
+The faulting thread is `metal gpu stream`, and its stack names the culprit:
+
+```
+objc_retain
+-[MPSNDArrayMultiaryKernel encodeToCommandEncoder:commandBuffer:source...]
+at::native::mps::tiled_bmm_out_mps_impl
+at::native::structured_bmm_out_mps::impl
+at::native::_matmul_impl -> at::native::matmul
+```
+
+That is a use-after-free inside PyTorch's **tiled** batched-matmul path — the
+implementation Metal falls back to when one operand is too large for a single
+command buffer — reached from the streamed attention's score computation. It is
+a driver-side fault, not an out-of-memory error, which is why nothing raises,
+and why the 3x slowdown beforehand is the only warning.
+
+All three failed attempts died at the same boundary — the end of a denoising
+wave, where the previous wave's score buffers are released and the next wave
+allocates its own: 6 views at step 2, six proposals at RCP step 0, three views
+at the end of step 1.
 
 ## Current configuration
 
 `FDANYONE_VIEWS_PER_GROUP=3` denoises the six targets as two waves of three,
-which roughly halves every activation term: the FFN hidden state drops from
-19 GB to 9 GB, the projection tensors from ~16 GB to ~8 GB, the attention score
-blocks from 2.7 GB to 1.4 GB. `FDANYONE_TILED_VAE=1` keeps the decoder under the
-device budget.
+which halves every per-view activation: at 27,280 tokens a view, the score and
+softmax buffers fall from ~32 GB (six views) to ~16 GB, the FFN hidden from
+4.7 GB to 2.4 GB, the fp16 output accumulator from 2.0 GB to 1.0 GB.
+`FDANYONE_TILED_VAE=1` keeps the decoder under the device budget.
+
+Those sum to roughly 50 GB with the 12.3 GB of weights, against a measured
+94 GB peak at six views. The gap is allocator behaviour — cached blocks from
+transients that are not released — not a term I have accounted for, and it is
+the reason shrinking the group did not by itself make the step survive.
 
 Projected total for one clip: denoising ~60–75 min (two waves of four steps),
 decode ~168 min, encode and pose ~3 min, so roughly four hours. The decode stage
@@ -90,27 +111,29 @@ reference.
 
 ## Recommendations, in the order I would take them
 
-1. **Chunk the FFN over tokens.** `_feed_forward` materialises the entire hidden
-   state: 6 views x 109k tokens x 14,336 dims x 2 bytes = 19 GB, the largest
-   single allocation in the step. Processing 16k-token slices keeps it near 2 GB
-   with identical arithmetic. This is the only lever here that is exact,
-   device-local, and large; it would have prevented the crash that started this.
-2. **Group size** (`FDANYONE_VIEWS_PER_GROUP`, implemented). Trade time for peak
-   memory. Three views per group already fits with headroom.
+1. **Shrink the attention key block** (`FDANYONE_ATTENTION_KEY_BLOCK`, default
+   2048). The score tensor is `heads x tokens x block x 2 bytes` = 2.7 GB per
+   view at 2048, and the softmax weights are a second copy of the same size, so
+   six views carry ~32 GB of score buffers per call — the largest allocation in
+   a step, ahead of the FFN (0.78 GB per view). A 512-wide block cuts that to
+   ~8 GB, keeps each GEMM below the size where PyTorch switches to the buggy
+   tiled path, and costs iterations rather than flops.
+2. **Group size** (`FDANYONE_VIEWS_PER_GROUP`, implemented). Scales every
+   activation term linearly; three views per group already fits with headroom.
+   Note that shrinking the group re-enables RCP (see above).
 3. **Tiled VAE** (`FDANYONE_TILED_VAE`, implemented) for hosts whose decoder peak
    exceeds the budget: 84 GB instead of 128 GB, at ~1.8x the decode time.
-4. **Attention key block** (`ATTENTION_KEY_BLOCK`, currently 2048). Halving it
-   saves ~1.4 GB of score buffer per step. Time impact unmeasured; the earlier
-   2048-to-4096 comparison moved 59 s to 56 s, so the block size is not a large
-   performance knob.
+4. **Chunk the FFN over tokens.** Smaller than it looks with the correct token
+   count: `_feed_forward` materialises 6 views x 27,280 tokens x 14,336 dims x
+   2 bytes = 4.7 GB, so slicing it saves ~4 GB rather than the 17 GB an earlier
+   miscount suggested.
 5. **FP16 output accumulator** in `chunked_attention`, with FP32 softmax
-   statistics. Saves ~1 GB and some memory traffic; the precision risk is low
-   because the running max and sum stay in FP32.
-6. **Contiguous key operand.** `torch.matmul(q, keys.transpose(-1, -2))` hands
-   Metal a strided operand. Materialising the transpose once per call is a
-   two-line experiment with unknown payoff — worth measuring before believing,
-   since the throughput implied by the end-to-end step (~28 TFLOPS) is already
-   near this class of GPU's fp16 peak, unlike the inflated single-call figure.
+   statistics. Saves ~1 GB per view and some memory traffic; precision risk is
+   low because the running max and sum stay in FP32.
+6. **Contiguous key operand.** An isolated measurement of the score GEMM reached
+   ~10 TFLOPS at every block width, while a full step averages ~4 TFLOPS, so the
+   matmul itself is not obviously miscompiled. Treat this as an experiment, not
+   a fix.
 
 ## Why quantization is not the answer here
 

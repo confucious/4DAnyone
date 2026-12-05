@@ -70,7 +70,7 @@ convolutions, bilinear resampling) have no `bfloat16` implementation.
   features) and on CPU.
 - **Generation is compute-bound, and the VAE decoder is the peak.** PyTorch's
   Metal SDPA materializes the full score matrix, and a 1280x704 clip makes the
-  DiT attend over 109k tokens per view (31x80x44). `attention()` therefore
+  DiT attend over 27,280 tokens per view (31x40x22 after the 1x2x2 patch). `attention()` therefore
   streams keys in 2048-token blocks with an online softmax, which keeps memory
   linear and is numerically identical to SDPA. Measured end to end on an
   M-series GPU with the released weights:
