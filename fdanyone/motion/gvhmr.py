@@ -24,6 +24,7 @@ from pathlib import Path
 
 from fdanyone.device import empty_cache
 from fdanyone.errors import AssetError, VideoContractError
+from fdanyone.motion.cuda_compat import redirect_cuda
 from fdanyone.motion.result import SMPL_PARAMETER_NAMES, MotionResult
 from fdanyone.vendor.pytorch3d_compat import install_if_needed as install_pytorch3d_compat
 from fdanyone.video import CanonicalClip
@@ -150,7 +151,39 @@ def _install_optional_import_stubs() -> None:
     sys.modules[module.__name__] = module
 
 
-def _register_inference_store() -> None:
+def _patch_tracker_device(device: str) -> None:
+    """Point GVHMR's YOLO tracker at the selected accelerator.
+
+    ``Tracker.track`` builds its own config with ``device: "cuda"``, which
+    ultralytics rejects outright when no CUDA device exists. The predictor is
+    wrapped per instance so the choice follows this run instead of upstream's
+    assumption, without editing the checked-out submodule.
+    """
+
+    from hmr4d.utils.preproc import tracker as tracker_module
+
+    original_init = tracker_module.Tracker.__init__
+    if getattr(original_init, "_fdanyone_device", None) == device:
+        return
+
+    def __init__(self) -> None:
+        original_init(self)
+        model = self.yolo
+        track = model.track
+
+        def tracked(*args, **kwargs):
+            # ``Tracker.track`` passes device as a keyword, so overriding the
+            # keyword here wins without reimplementing its loop.
+            kwargs["device"] = device
+            return track(*args, **kwargs)
+
+        model.track = tracked
+
+    setattr(__init__, "_fdanyone_device", device)  # marker: idempotent re-application
+    tracker_module.Tracker.__init__ = __init__
+
+
+def _register_inference_store(device: str) -> None:
     """Register only the Hydra groups referenced by GVHMR's demo config."""
 
     _install_optional_import_stubs()
@@ -160,6 +193,8 @@ def _register_inference_store() -> None:
         "hmr4d.network.gvhmr.relative_transformer",
     ):
         importlib.import_module(module)
+
+    _patch_tracker_device(device)
 
     # GVHMR installs a colored handler on the root logger. Remove only that
     # duplicate because the public pipeline already owns a handler.
@@ -289,7 +324,7 @@ def run_gvhmr(
     output_root = Path(output_dir).expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)
 
-    with gvhmr_imports(root), _legacy_checkpoint_loading():
+    with gvhmr_imports(root), _legacy_checkpoint_loading(), redirect_cuda(device):
         install_pytorch3d_compat()
         import hydra
         import torch
@@ -299,7 +334,7 @@ def run_gvhmr(
         from hydra import compose, initialize_config_module
         from omegaconf import open_dict
 
-        _register_inference_store()
+        _register_inference_store(device)
         with initialize_config_module(version_base="1.3", config_module="hmr4d.configs"):
             cfg = compose(
                 config_name="demo",

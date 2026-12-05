@@ -58,13 +58,16 @@ convolutions, bilinear resampling) have no `bfloat16` implementation.
 
 ## Limitations
 
-- **Human motion recovery needs GVHMR.** `third_party/GVHMR` is checked out but
-  its checkpoints are not: `python scripts/download_model.py` fetches and links
-  them. Its own `requirements.txt` pins `torch==2.3.0+cu121`, so install only
-  its pure-Python dependencies alongside this environment instead of its
-  requirements file, and note that its inference path (103 `cuda` call sites
-  across `hmr4d`) still assumes CUDA. The 4DAnyone stages downstream of motion
-  (DiT, VAE, conditioning, 4DGS) are portable; GVHMR itself is not ported.
+- **GVHMR needs its own dependencies installed by hand.** `third_party/GVHMR`
+  is checked out and its checkpoints come from
+  `python scripts/download_model.py`, but its `requirements.txt` pins
+  `torch==2.3.0+cu121`, so install only the pure-Python pieces this build
+  needs: `ultralytics==8.3.253`, `pytorch-lightning`, `timm==0.9.12`,
+  `hydra-zen`, `smplx==0.1.28` and `transformers`. `hmr4d` calls `.cuda()`
+  unconditionally, which `fdanyone/motion/cuda_compat.py` redirects to the
+  selected device for the duration of the call; the motion stage runs on Metal
+  (38.5 s per 121-frame clip, cold, including tracker, ViTPose and HMR2
+  features) and on CPU.
 - **Generation is compute-bound, not memory-bound.** PyTorch's Metal SDPA
   materializes the full score matrix, and a 1280x704 clip makes the DiT attend
   over 109k tokens per view (31x80x44). `attention()` therefore streams keys in
@@ -110,4 +113,9 @@ The following were executed on Metal (M-series, macOS 27, torch 2.8.0):
   on a synthetic 6-camera, 4-frame scene, producing `rgb.mp4` and alpha frames.
 - The canonical clip contract: `decode_canonical_clip` and the lossless
   `write_gvhmr_video` round trip with the bundled PyAV/libx264 build.
+- The full motion stage on Metal and on CPU, cold, from a bundled example clip:
+  tracker, ViTPose, HMR2 features and the GVHMR transformer, producing a saved
+  `MotionResult` for all 121 frames.
+- The skeleton/conditioning stage on Metal: BiRefNet masks, SMPL-X body
+  geometry and six target skeleton videos for a six-view plan.
 

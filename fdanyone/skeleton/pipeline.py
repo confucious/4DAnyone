@@ -200,6 +200,21 @@ def _gvhmr_geometry_context(gvhmr_root: Path):
         yield
 
 
+def _load_body_matrix(path: Path, device):
+    """Load a regressor matrix, which may be stored as a sparse COO tensor.
+
+    Metal has no sparse backend, so the matrix is densified once on the host and
+    moved afterwards; CUDA and CPU keep the stored layout.
+    """
+
+    import torch
+
+    matrix = torch.load(path, map_location="cpu", weights_only=True)
+    if matrix.layout != torch.strided and torch.device(device).type == "mps":
+        matrix = matrix.to_dense()
+    return matrix.to(device)
+
+
 def _body_geometry(
     motion: MotionResult,
     regressor_path: Path,
@@ -242,8 +257,8 @@ def _body_geometry(
             )
         keypoints_global = (vertices_global[:, support] * weights[None, :, :, None]).sum(dim=2)
         keypoints_incam = (vertices_incam[:, support] * weights[None, :, :, None]).sum(dim=2)
-        smplx_to_smpl = torch.load(smplx_to_smpl_path, map_location=torch_device, weights_only=True)
-        joint_regressor = torch.load(joint_regressor_path, map_location=torch_device, weights_only=True)
+        smplx_to_smpl = _load_body_matrix(smplx_to_smpl_path, torch_device)
+        joint_regressor = _load_body_matrix(joint_regressor_path, torch_device)
         vertices_smpl = torch.stack([torch.matmul(smplx_to_smpl, frame) for frame in vertices_global])
         offset = torch.einsum("jv,vi->ji", joint_regressor, vertices_smpl[0])[0]
         offset = offset.clone()

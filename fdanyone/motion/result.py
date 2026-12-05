@@ -122,17 +122,23 @@ class MotionResult:
         root = Path(directory).expanduser().resolve()
         root.mkdir(parents=True, exist_ok=True)
         tensor_path = root / "motion.safetensors"
+        # A static camera makes GVHMR alias the in-camera and global parameters,
+        # and safetensors refuses tensors that share storage. Each entry gets its
+        # own copy so both names stay loadable.
+        def owned(tensor):
+            return tensor.detach().to("cpu").contiguous().clone()
+
         tensors = {
             **{
-                f"smpl_params_global.{name}": self.smpl_params_global[name].detach().cpu().contiguous()
+                f"smpl_params_global.{name}": owned(self.smpl_params_global[name])
                 for name in SMPL_PARAMETER_NAMES
             },
             **{
-                f"smpl_params_incam.{name}": self.smpl_params_incam[name].detach().cpu().contiguous()
+                f"smpl_params_incam.{name}": owned(self.smpl_params_incam[name])
                 for name in SMPL_PARAMETER_NAMES
             },
-            "K_fullimg": self.K_fullimg.detach().cpu().contiguous(),
-            "observed_keypoints_2d": self.observed_keypoints_2d.detach().cpu().contiguous(),
+            "K_fullimg": owned(self.K_fullimg),
+            "observed_keypoints_2d": owned(self.observed_keypoints_2d),
         }
         save_file(tensors, str(tensor_path))
         metadata = {
