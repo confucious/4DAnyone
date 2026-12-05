@@ -76,13 +76,33 @@ wave, where the previous wave's score buffers are released and the next wave
 allocates its own: 6 views at step 2, six proposals at RCP step 0, three views
 at the end of step 1.
 
+Narrowing the key block keeps the score tensor out of the tiled path, and that
+is enough to make the same shapes survive. Measured on one step each, quiet
+machine:
+
+| Targets | Key block | Wave time | Driver peak | Result |
+| ---: | ---: | ---: | ---: | --- |
+| 6 | 2048 | 888 s | 94 GB | segfault |
+| 3 | 2048 | — | — | segfault |
+| 3 | 512 | 398–400 s | 57.6 GB | clean |
+| 6 | 512 | 752 s | 76.8 GB | clean |
+
+Per-view time is 133 s at both block widths, so the width costs nothing
+measurable — the 512 block is also 136 s faster than 2048 at six views, which is
+within run-to-run noise but certainly not slower. Six views at 512 leaves ~30 GB
+of headroom on this host, so the released single-wave layout is usable and the
+split into groups of three is not needed.
+
 ## Current configuration
 
-`FDANYONE_VIEWS_PER_GROUP=3` denoises the six targets as two waves of three,
-which halves every per-view activation: at 27,280 tokens a view, the score and
-softmax buffers fall from ~32 GB (six views) to ~16 GB, the FFN hidden from
-4.7 GB to 2.4 GB, the fp16 output accumulator from 2.0 GB to 1.0 GB.
-`FDANYONE_TILED_VAE=1` keeps the decoder under the device budget.
+`FDANYONE_ATTENTION_KEY_BLOCK=512` and `FDANYONE_TILED_VAE=1`, with the default
+group of six. The block keeps each score GEMM below the size where PyTorch picks
+the faulty tiled path, which takes the six-view peak from 94 GB to 76.8 GB and
+the step from 888 s to 752 s; tiling bounds the encode (95 GB untiled) and the
+decode (128 GB untiled) peaks, which happen before and after the denoiser is
+resident. Nothing else deviates from the released recipe — all six views attend
+to each other in one forward, and RCP stays off because six targets do not
+exceed a group of six.
 
 Those sum to roughly 50 GB with the 12.3 GB of weights, against a measured
 94 GB peak at six views. The gap is allocator behaviour — cached blocks from
