@@ -68,14 +68,28 @@ convolutions, bilinear resampling) have no `bfloat16` implementation.
   selected device for the duration of the call; the motion stage runs on Metal
   (38.5 s per 121-frame clip, cold, including tracker, ViTPose and HMR2
   features) and on CPU.
-- **Generation is compute-bound, not memory-bound.** PyTorch's Metal SDPA
-  materializes the full score matrix, and a 1280x704 clip makes the DiT attend
-  over 109k tokens per view (31x80x44). `attention()` therefore streams keys in
-  2048-token blocks with an online softmax, which keeps memory linear and is
-  numerically identical to SDPA. Measured on an M-series GPU: 59 s for one
-  155k-token call, about 2.5 TFLOPS effective, so roughly 30 s at the
-  production 109k grid and hours per finished clip. Use Metal for validation,
-  small view counts, and reconstruction rather than production rendering.
+- **Generation is compute-bound, and the VAE decoder is the peak.** PyTorch's
+  Metal SDPA materializes the full score matrix, and a 1280x704 clip makes the
+  DiT attend over 109k tokens per view (31x80x44). `attention()` therefore
+  streams keys in 2048-token blocks with an online softmax, which keeps memory
+  linear and is numerically identical to SDPA. Measured end to end on an
+  M-series GPU with the released weights:
+
+  | Stage (1280x704, 121 frames) | Time | Peak driver memory |
+  | --- | ---: | ---: |
+  | VAE encode of the source | 163 s | 95 GB |
+  | Pose features, 6 views | 29 s | 26 GB |
+  | Denoising step, 1 view | 191 s | 57 GB |
+  | Denoising step, 6 views | 888 s | 94 GB |
+  | VAE decode, 1 view | 939 s | 128 GB |
+  | VAE decode, 1 view, tiled | 1,676 s | 84 GB |
+
+  A six-view Turbo clip (four RCP plus four target steps) therefore lands near
+  three hours, more than half of it decoding: views decode one at a time
+  because Metal exposes one device. The untiled decoder peak exceeds the
+  device's own budget, so `FDANYONE_TILED_VAE=1` trades roughly twice the
+  decode time for a peak that fits. Use Metal for validation, small view
+  counts, and reconstruction rather than production rendering.
 - **No FP64 and no complex tensors.** Any new code that needs them must compute
   on the CPU, as the RoPE and timestep embeddings now do.
 - **Stride-0 matmul inputs crash Metal.** `torch.nn.Linear` on a tensor produced

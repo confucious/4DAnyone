@@ -6,7 +6,14 @@ model and therefore stay together here instead of being exposed as knobs.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import os
+from dataclasses import dataclass, field
+
+
+def _environment_flag(name: str) -> bool:
+    """Read one boolean execution switch, defaulting to off."""
+
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 @dataclass(frozen=True)
@@ -27,7 +34,9 @@ class InferenceConfig:
     target_h264_crf: int = 18
     h264_preset: str = "medium"
     skeleton_max_dimension: int = 2048
-    tiled_vae: bool = False
+    # Execution switch, not a model choice: tiled decoding trades time for
+    # memory on hosts whose decoder peak exceeds the device budget.
+    tiled_vae: bool = field(default_factory=lambda: _environment_flag("FDANYONE_TILED_VAE"))
     vae_tile_size: tuple[int, int] = (52, 30)
     vae_tile_stride: tuple[int, int] = (26, 15)
 
